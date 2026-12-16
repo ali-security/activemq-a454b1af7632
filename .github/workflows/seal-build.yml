@@ -1,0 +1,86 @@
+# Build and test workflow for the sealed activemq-openwire-legacy artifact.
+# Upstream ActiveMQ 5.16.x has no GitHub Actions CI (it builds on Apache Jenkins,
+# see Jenkinsfile: JDK 1.8 + Maven 3, `mvn clean install -DskipTests` then
+# `mvn -B -e -fae test`), so this workflow translates that recipe.
+#   legacy     - `mvn install -pl activemq-openwire-legacy -am`: builds the published jar and
+#                runs the openwire-generator, activemq-client and activemq-openwire-legacy
+#                suites in full (the client's OpenWire marshallers are patched paths too).
+#   openwire   - activemq-unit-tests holds the marshalling tests for every OpenWire version
+#                (org.apache.activemq.openwire.v1..v9, i.e. the legacy v2..v8 marshallers);
+#                the module takes ~10h in full, so it runs every openwire/** test class plus
+#                the wire-format negotiation / marshalling broker tests.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs each leg normal tests'
+        required: false
+        default: ''
+
+env:
+  MAVEN_VERSION: 3.9.4
+  MAVEN_OPTS: -Xmx2g
+  MVN_ARGS: -B -e -V -Drat.skip=true -Dsurefire.printSummary=true
+
+jobs:
+  build:
+    name: build (${{ matrix.leg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: legacy
+            modules: activemq-openwire-legacy
+            tests: ''
+          - leg: openwire
+            modules: activemq-unit-tests
+            tests: '**/openwire/**/*Test.java,OpenWireLegacyValidationTest,OpenWireValidationTest,WireformatNegociationTest,MarshallingBrokerTest,InactivityMonitorTest,AMQ4893Test,SslTransportFactoryTest'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: maven
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: maven-dist-${{ runner.os }}-${{ env.MAVEN_VERSION }}
+      - name: Install Maven
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz | tar -xz -C ~
+      - name: Add Maven to PATH
+        run: echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+      - name: Install upstream modules without tests (coverage legs)
+        if: matrix.leg != 'legacy'
+        run: mvn $MVN_ARGS install -q -pl "${{ matrix.modules }}" -am -DskipTests
+      - name: Build and test
+        run: |
+          FILTER_ARGS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            FILTER_ARGS="-Dtest=${{ inputs.test-filter }} -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false"
+          elif [ -n "${{ matrix.tests }}" ]; then
+            FILTER_ARGS="-Dtest=${{ matrix.tests }} -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          if [ "${{ matrix.leg }}" = "legacy" ]; then
+            mvn $MVN_ARGS install -fae -pl activemq-openwire-legacy -am $FILTER_ARGS
+          else
+            mvn $MVN_ARGS install -fae -pl "${{ matrix.modules }}" $FILTER_ARGS
+          fi
+      - name: Test report
+        if: always()
+        run: python3 .github/workflows/seal-test-report.py
+      - name: Upload activemq-openwire-legacy jar
+        if: matrix.leg == 'legacy'
+        uses: actions/upload-artifact@v4
+        with:
+          name: activemq-openwire-legacy-jar
+          path: activemq-openwire-legacy/target/activemq-openwire-legacy-5.16.5.jar
+          if-no-files-found: error
